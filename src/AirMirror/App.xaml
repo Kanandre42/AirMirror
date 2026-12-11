@@ -159,6 +159,29 @@
                 </Setter>
             </Style>
 
+            <!-- ================= Password field ================= -->
+            <Style x:Key="PasswordField" TargetType="PasswordBox">
+                <Setter Property="Foreground" Value="{StaticResource TextBrush}" />
+                <Setter Property="FontFamily" Value="Segoe UI Variable Text, Segoe UI" />
+                <Setter Property="FontSize" Value="13.5" />
+                <Setter Property="Height" Value="40" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="PasswordBox">
+                            <Border x:Name="bd" Background="{StaticResource FieldBrush}" CornerRadius="10"
+                                    BorderBrush="{StaticResource LineBrush}" BorderThickness="1" Padding="11,0">
+                                <ScrollViewer x:Name="PART_ContentHost" VerticalAlignment="Center" />
+                            </Border>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                                    <Setter TargetName="bd" Property="BorderBrush" Value="{StaticResource AccentBrush}" />
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
             <!-- ================= Switch ================= -->
             <Style x:Key="Switch" TargetType="CheckBox">
                 <Setter Property="Foreground" Value="{StaticResource TextBrush}" />

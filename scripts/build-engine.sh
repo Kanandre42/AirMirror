@@ -4,10 +4,8 @@
 # =============================================================================
 #  Run this INSIDE an "MSYS2 UCRT64" terminal (not MSYS, not MINGW64).
 #
-#  UxPlay is distributed under GPLv3. It is built from "master" (1.74+) because
-#  that is the first branch shipping its own mDNS responder: that is what makes
-#  the PC show up in the iPhone's "Screen Mirroring" WITHOUT installing Apple's
-#  Bonjour SDK.
+#  UxPlay is distributed under GPLv3. The pinned 1.74 revision includes its own
+#  mDNS responder, so discovery does not require Apple's Bonjour SDK.
 # =============================================================================
 set -euo pipefail
 
@@ -15,6 +13,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="$ROOT/build/uxplay"
 SRC_DIR="$BUILD_DIR/UxPlay"
 OUT_DIR="$ROOT/engine"
+UXPLAY_REVISION=f2c4a66e704859e791e139db4f3fdba79cd838f9
 
 mkdir -p "$BUILD_DIR" "$OUT_DIR"
 cd /tmp
@@ -47,13 +46,17 @@ pacman -S --needed --noconfirm \
     mingw-w64-ucrt-x86_64-gst-plugins-ugly \
     mingw-w64-ucrt-x86_64-gst-libav
 
-echo "==> [3/5] Fetching the UxPlay source"
-if [ -d "$SRC_DIR/.git" ]; then
-    git -C "$SRC_DIR" fetch --depth 1 origin master
-    git -C "$SRC_DIR" reset --hard origin/master
-else
-    rm -rf "$SRC_DIR"
-    git clone --depth 1 https://github.com/FDH2/UxPlay.git "$SRC_DIR"
+echo "==> [3/5] Checking out UxPlay $UXPLAY_REVISION"
+if [ ! -d "$SRC_DIR/.git" ]; then
+    git init "$SRC_DIR"
+fi
+if ! git -C "$SRC_DIR" cat-file -e "$UXPLAY_REVISION^{commit}" 2>/dev/null; then
+    git -C "$SRC_DIR" fetch --depth 1 https://github.com/FDH2/UxPlay.git "$UXPLAY_REVISION"
+fi
+git -C "$SRC_DIR" checkout --detach "$UXPLAY_REVISION"
+if ! git -C "$SRC_DIR" diff --quiet "$UXPLAY_REVISION" --; then
+    echo "UxPlay checkout has local modifications. Use a clean build directory." >&2
+    exit 1
 fi
 
 echo "==> [4/5] Configure + build (Ninja)"

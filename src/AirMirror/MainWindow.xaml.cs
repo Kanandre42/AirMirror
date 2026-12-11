@@ -29,9 +29,13 @@ public partial class MainWindow : Window
     private int _portraitFixes;
     private bool _ready;
     private bool _syncingVolume;
+    private long? _accessChangeVersion;
     private bool _started;
     private bool _measuring;
     private bool _autoMeasurePending;
+    private bool _qualityPending;
+    private int _qualitySelectionVersion;
+    private int _mirrorGoneTicks;
     private NetworkSample? _lastSample;
 
     public MainWindow()
@@ -39,7 +43,7 @@ public partial class MainWindow : Window
         _settings = AppSettings.Load();
         InitializeComponent();
 
-        _engine = new AirPlayEngine(_settings);
+        _engine = new AirPlayEngine(_settings, Dispatcher);
         _engine.LogReceived += AppendLog;
         _engine.Changed += () => Dispatcher.BeginInvoke(new Action(RefreshState));
 
@@ -47,25 +51,26 @@ public partial class MainWindow : Window
         FitCheck.IsChecked = _settings.FitIPhoneWindow;
         TopMostCheck.IsChecked = _settings.KeepMirrorOnTop;
         LowLatencyCheck.IsChecked = _settings.LowLatency;
+        PasswordInput.Password = _settings.Password ?? "";
+        RestrictCheck.IsChecked = _settings.RestrictClients;
+        AllowBox.Text = string.Join(", ", _settings.AllowedDeviceIds);
+        UpdateAccessNote();
 
         QualityBox.ItemsSource = Array.ConvertAll(QualityProfile.All, p => p.Label);
         QualityBox.SelectedIndex = Array.FindIndex(QualityProfile.All, p =>
             p.Id == (_settings.Quality.Length == 0 ? "fluid" : _settings.Quality));
         UpdateQualityNote();
 
-        // On a short screen (or with high display scaling) the window would
-        // overflow: clamp it to the work area.
-        var workArea = SystemParameters.WorkArea;
-        var maxHeight = Math.Max(560, workArea.Height - 24);
-        if (Height > maxHeight)
-        {
-            Height = maxHeight;
-        }
+        FitToWorkArea(SystemParameters.WorkArea);
 
         SyncVolumeFromSystem();
         _ready = true;
 
         AppendLog($"AirMirror ready. Default audio device: {(_audio.IsAvailable ? "found" : "missing")}.");
+        if (_settings.LoadError is { } loadError)
+        {
+            AppendLog(loadError);
+        }
 
         _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
         _timer.Tick += (_, _) => RefreshState();
@@ -78,6 +83,18 @@ public partial class MainWindow : Window
         RefreshState();
     }
 
+    private void FitToWorkArea(Rect workArea)
+    {
+        const double screenMargin = 24;
+        if (workArea.Width > screenMargin && workArea.Height > screenMargin)
+        {
+            Width = Math.Min(Width, workArea.Width - screenMargin);
+            Height = Math.Min(Height, workArea.Height - screenMargin);
+        }
+
+        HomeHint.Visibility = Height < 400 ? Visibility.Collapsed : Visibility.Visible;
+    }
+
     private async Task StartReceiverAsync()
     {
         if (_started)
@@ -86,6 +103,11 @@ public partial class MainWindow : Window
         }
 
         _started = true;
+        if (_settings.LoadError is not null)
+        {
+            return;
+        }
+
         _enginePath = EngineLocator.Find(_settings.EnginePath);
         if (_enginePath is null)
         {
@@ -147,6 +169,9 @@ public partial class MainWindow : Window
             MirrorWindow.PruneClosedWindows();
         }
 
+        ResolvePendingQuality();
+        UpdateAccessNote();
+
         UpdateControls();
         UpdateStatus();
         FlushLog();
@@ -167,7 +192,7 @@ public partial class MainWindow : Window
 
     private void UpdateQualityNote()
     {
-        QualityNote.Text = _settings.EffectiveProfile.Short;
+        QualityNote.Text = _settings.EffectiveProfile.Short + (_qualityPending ? " (pending)" : "");
     }
 
     private void Quality_Changed(object sender, SelectionChangedEventArgs e)
@@ -183,13 +208,14 @@ public partial class MainWindow : Window
             return;
         }
 
+        var selectionVersion = ++_qualitySelectionVersion;
         _settings.Quality = profile.Id;
         _settings.Save();
         UpdateQualityNote();
 
         if (profile.Id == "auto")
         {
-            _ = ApplyAutoQualityAsync();
+            _ = ApplyAutoQualityAsync(selectionVersion);
             return;
         }
 
@@ -197,17 +223,30 @@ public partial class MainWindow : Window
     }
 
     /// <summary>Automatic mode: measure the link, derive a profile and apply it.</summary>
-    private async Task ApplyAutoQualityAsync()
+    private async Task ApplyAutoQualityAsync(int selectionVersion)
     {
         var sample = await MeasureNetworkAsync();
+        if (selectionVersion != _qualitySelectionVersion)
+        {
+            return;
+        }
+
         if (sample is null)
         {
-            AppendLog("Automatic profile: network not measurable, keeping 1080p 60 fps.");
+            AppendLog($"Automatic profile: nothing to measure; keeping {_settings.EffectiveProfile.Short}.");
             ApplyQualityChange(_settings.EffectiveProfile.Short);
             return;
         }
 
-        _settings.AutoProfile = QualityProfile.Recommend(sample);
+        if (QualityProfile.Recommend(sample) is not { } recommended)
+        {
+            AppendLog($"Automatic profile: {Describe(sample)} — latency unknown, keeping {_settings.EffectiveProfile.Short}.");
+            UpdateQualityNote();
+            ApplyQualityChange(_settings.EffectiveProfile.Short);
+            return;
+        }
+
+        _settings.AutoProfile = recommended;
         _settings.Save();
         UpdateQualityNote();
         AppendLog($"Automatic profile: {Describe(sample)} → {_settings.EffectiveProfile.Short}.");
@@ -216,29 +255,43 @@ public partial class MainWindow : Window
 
     private async Task MeasureDuringSessionAsync()
     {
+        var selectionVersion = _qualitySelectionVersion;
+        var launchVersion = _engine.LaunchVersion;
         // Let the first frame and the video stream settle before testing.
         await Task.Delay(3000);
-        if (_mirrorHwnd == IntPtr.Zero)
+        if (_mirrorHwnd == IntPtr.Zero || _settings.Quality != "auto" ||
+            selectionVersion != _qualitySelectionVersion || launchVersion != _engine.LaunchVersion)
         {
             return;
         }
 
-        if (await RefreshAutoProfileAsync(log: true))
+        if (await RefreshAutoProfileAsync(log: true, launchVersion))
         {
-            AppendLog("New frame rate selected: it will be requested on the next mirroring session (\"Disconnect\" button).");
+            ApplyQualityChange(_settings.EffectiveProfile.Short);
         }
     }
 
     /// <summary>Measures the network and stores the recommended profile. Returns true if it changed.</summary>
-    private async Task<bool> RefreshAutoProfileAsync(bool log)
+    private async Task<bool> RefreshAutoProfileAsync(bool log, long? launchVersion = null)
     {
+        var selectionVersion = _qualitySelectionVersion;
         var sample = await MeasureNetworkAsync();
-        if (sample is null)
+        if (sample is null || selectionVersion != _qualitySelectionVersion ||
+            (launchVersion is { } measuredLaunch && measuredLaunch != _engine.LaunchVersion))
         {
             return false;
         }
 
-        var recommended = QualityProfile.Recommend(sample);
+        if (QualityProfile.Recommend(sample) is not { } recommended)
+        {
+            if (log)
+            {
+                AppendLog($"Wi-Fi: {Describe(sample)} — latency unknown, quality left unchanged.");
+            }
+
+            return false;
+        }
+
         var changed = recommended != _settings.AutoProfile;
         _settings.AutoProfile = recommended;
         _settings.Save();
@@ -247,7 +300,10 @@ public partial class MainWindow : Window
         if (log)
         {
             AppendLog(changed
-                ? $"Wi-Fi: {Describe(sample)} → profile {_settings.EffectiveProfile.Short} (on next connection)."
+                ? $"Wi-Fi: {Describe(sample)} → profile {_settings.EffectiveProfile.Short} " +
+                  (_mirrorHwnd != IntPtr.Zero
+                      ? "(queued; applied when this session ends)."
+                      : "(applied on the next engine start).")
                 : $"Wi-Fi: {Describe(sample)} → profile {_settings.EffectiveProfile.Short} confirmed.");
         }
 
@@ -262,19 +318,27 @@ public partial class MainWindow : Window
     {
         if (_engine.ProcessId is null)
         {
-            AppendLog($"Video quality: {label} (when reception starts).");
+            _qualityPending = false;
+            UpdateQualityNote();
+            AppendLog($"Video quality: {label} (applied when reception starts).");
             return;
         }
 
         if (_mirrorHwnd != IntPtr.Zero)
         {
-            AppendLog($"Video quality: {label} — applied on the iPhone's next connection.");
+            // UxPlay reads -s/-fps at startup only: the stream cannot change mid-session,
+            // so the change is queued instead of pretending it is already active.
+            _qualityPending = true;
+            UpdateQualityNote();
+            AppendLog($"Video quality: {label} — queued; the receiver restarts when this mirroring session ends (or press Disconnect).");
             return;
         }
 
         _engine.Restart();
         _portraitFixes = 0;
-        AppendLog($"Video quality: {label} — engine restarted.");
+        _qualityPending = false;
+        UpdateQualityNote();
+        AppendLog($"Video quality: {label} — receiver restarted.");
         RefreshState();
     }
 
@@ -297,7 +361,8 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             AppendLog("Network measurement failed: " + ex.Message);
-            UpdateNetworkCard(null);
+            NetworkTitle.Text = "Network unavailable";
+            NetworkDetail.Text = "Measurement failed: " + ex.Message;
             return null;
         }
         finally
@@ -319,46 +384,64 @@ public partial class MainWindow : Window
             ? $"iPhone {sample.Peer}"
             : $"Router / gateway {sample.Peer}";
 
-        if (sample.AvgMs <= 0)
+        if (!sample.HasResponse)
         {
             NetworkDetail.Text =
-                $"No response (loss {sample.LossPercent:0} %) • {LinkText(sample)}. " +
-                "The iPhone may ignore pings: measuring towards the router is still reliable.";
+                $"No reply (host or router may filter pings): latency unknown, quality left unchanged. {LinkText(sample)}.";
+
             return;
         }
 
+        var method = sample.ViaTcp ? "TCP" : "ICMP";
         var jitter = sample.JitterMs > 0 ? $"jitter {sample.JitterMs:0.0} ms" : "no jitter";
-        var loss = sample.LossPercent > 0 ? $"{sample.LossPercent:0} % loss" : "no loss";
+        var loss = !sample.LossKnown
+            ? "loss unknown (ICMP filtered)"
+            : sample.LossPercent > 0 ? $"{sample.LossPercent:0} % loss" : "no loss";
         NetworkDetail.Text =
-            $"Latency {sample.AvgMs:0} ms (min {sample.MinMs:0}, max {sample.MaxMs:0}, {jitter}) • {loss} • {LinkText(sample)}";
+            $"Latency {sample.AvgMs:0} ms (min {sample.MinMs:0}, max {sample.MaxMs:0}, {jitter}) • {loss} • {method} • {LinkText(sample)}";
     }
 
     private static string LinkText(NetworkSample sample) => sample.LinkMbps > 0
         ? $"{(sample.Wireless ? "Wi-Fi" : "link")} {sample.LinkMbps:0} Mbit/s"
         : "unknown rate";
 
-    private static string Describe(NetworkSample sample) => sample.AvgMs > 0
-        ? $"{sample.AvgMs:0} ms, jitter {sample.JitterMs:0.0} ms, loss {sample.LossPercent:0} %, {LinkText(sample)}"
-        : $"no response, loss {sample.LossPercent:0} %, {LinkText(sample)}";
+    private static string Describe(NetworkSample sample) => sample.HasResponse
+        ? $"{sample.AvgMs:0} ms{(sample.ViaTcp ? " (TCP)" : "")}, jitter {sample.JitterMs:0.0} ms, " +
+          $"loss {(sample.LossKnown ? sample.LossPercent.ToString("0") + " %" : "unknown")}, {LinkText(sample)}"
+        : $"no reply, latency unknown, {LinkText(sample)}";
 
     private async void Measure_Click(object sender, RoutedEventArgs e)
     {
+        var selectionVersion = _qualitySelectionVersion;
         MeasureButton.IsEnabled = false;
         try
         {
             var sample = await MeasureNetworkAsync();
-            if (sample is null)
+            if (sample is null || selectionVersion != _qualitySelectionVersion)
             {
                 return;
             }
 
-            var recommended = QualityProfile.Recommend(sample);
+            if (QualityProfile.Recommend(sample) is not { } recommended)
+            {
+                AppendLog($"Measurement: {Describe(sample)} — quality left unchanged.");
+                return;
+            }
+            var changed = recommended != _settings.AutoProfile;
             _settings.AutoProfile = recommended;
             _settings.Save();
             UpdateQualityNote();
 
-            AppendLog($"Measurement: {Describe(sample)} → recommended {QualityProfile.ById(recommended).Short}" +
-                      (_settings.Quality == "auto" ? " (applied on next connection)." : "."));
+            AppendLog($"Measurement: {Describe(sample)} → " +
+                      (_settings.Quality == "auto"
+                          ? $"{_settings.EffectiveProfile.Short}."
+                          : $"recommended {QualityProfile.ById(recommended).Short} (automatic mode only)."));
+
+            if (_settings.Quality == "auto" && changed)
+            {
+                ApplyQualityChange(_settings.EffectiveProfile.Short);
+            }
+
         }
         finally
         {
@@ -415,6 +498,46 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>
+    /// Applies a queued quality change as soon as the mirroring session is over:
+    /// UxPlay only reads -s/-fps at startup, and claiming "next connection" without
+    /// a restart would leave the promised profile unapplied.
+    /// </summary>
+    private void ResolvePendingQuality()
+    {
+        if (_mirrorHwnd != IntPtr.Zero)
+        {
+            _mirrorGoneTicks = 0;
+            return;
+        }
+
+        if (!_qualityPending)
+        {
+            return;
+        }
+
+        if (_engine.ProcessId is null)
+        {
+            // Reception is stopped: the next start reads the current settings.
+            _qualityPending = false;
+            UpdateQualityNote();
+            return;
+        }
+
+        // Wait a moment: a window recreated by GStreamer (rotation) must not be
+        // mistaken for the end of the session.
+        if (++_mirrorGoneTicks < 4)
+        {
+            return;
+        }
+
+        _qualityPending = false;
+        _engine.Restart();
+        _portraitFixes = 0;
+        UpdateQualityNote();
+        AppendLog($"Video quality applied: {_settings.EffectiveProfile.Short} (receiver restarted after the session ended).");
+    }
+
     private void UpdateControls()
     {
         var running = _engine.ProcessId is not null;
@@ -426,6 +549,7 @@ public partial class MainWindow : Window
             StartButton.Content = startText;
         }
 
+        StartButton.IsEnabled = _settings.LoadError is null;
         DisconnectButton.IsEnabled = running;
         FullscreenButton.IsEnabled = connected;
         FirewallButton.IsEnabled = _enginePath is not null;
@@ -436,25 +560,32 @@ public partial class MainWindow : Window
         var running = _engine.ProcessId is not null;
         var connected = _mirrorHwnd != IntPtr.Zero;
 
-        if (_enginePath is null)
+        if (_settings.LoadError is not null)
+        {
+            SetStatus("Receiver paused", "MutedBrush",
+                "Open Settings and apply the access settings before starting reception.");
+        }
+        else if (_enginePath is null)
         {
             SetStatus("Engine not found", "MutedBrush",
-                "Install the AirPlay engine (uxplay.exe) to enable reception.");
+                "Open Diagnostics for engine setup instructions.");
         }
         else if (!running)
         {
             SetStatus("Receiver stopped", "MutedBrush",
-                "Start receiving: this PC will appear in \"Screen Mirroring\" on the iPhone.");
+                "Select Start receiving, then open Control Center → Screen Mirroring on the iPhone.");
         }
         else if (!connected)
         {
             SetStatus("Ready — waiting for the iPhone", "AccentBrush",
-                $"Device: \"{_engine.ServerName}\" • ports {_settings.Port}-{_settings.Port + 2} • same Wi-Fi required.");
+                $"Choose \"{_engine.ServerName}\" in Screen Mirroring.");
         }
         else
         {
             SetStatus("iPhone connected", "OkBrush",
-                "Mirror shown in its window. Use \"Full screen\" to enlarge it.");
+                _qualityPending
+                    ? $"Mirror shown. New quality ({_settings.EffectiveProfile.Short}) applies when this session ends."
+                    : "Mirror shown in its window. Use \"Full screen\" to enlarge it.");
         }
     }
 
@@ -591,14 +722,13 @@ public partial class MainWindow : Window
 
     private void StartStop_Click(object sender, RoutedEventArgs e)
     {
-        if (_engine.ProcessId is not null)
-        {
-            _engine.Stop();
-            AppendLog("Reception stopped.");
-        }
-        else
+        if (_engine.ProcessId is null)
         {
             _engine.Start();
+        }
+        else if (_engine.Stop())
+        {
+            AppendLog("Reception stopped.");
         }
 
         RefreshState();
@@ -606,9 +736,22 @@ public partial class MainWindow : Window
 
     private void Disconnect_Click(object sender, RoutedEventArgs e)
     {
-        _engine.DisconnectClient();
+        if (!_engine.DisconnectClient())
+        {
+            RefreshState();
+            return;
+        }
+
         _mirrorHwnd = IntPtr.Zero;
-        AppendLog("Disconnected: AirPlay session closed, receiver restarted.");
+        if (_qualityPending)
+        {
+            _qualityPending = false;
+            UpdateQualityNote();
+        }
+
+        AppendLog(_engine.ProcessId is not null
+            ? "Disconnected: AirPlay session closed, receiver restarted."
+            : "Disconnected: AirPlay session closed, receiver stopped.");
         RefreshState();
     }
 
@@ -693,6 +836,105 @@ public partial class MainWindow : Window
         }
     }
 
+    // ======================= Access control =======================
+
+    private void ApplyAccess_Click(object sender, RoutedEventArgs e)
+    {
+        AccessFeedback.Visibility = Visibility.Collapsed;
+        var enteredPassword = PasswordInput.Password;
+        var password = enteredPassword.Trim();
+        if (enteredPassword.Length > 0 && !AppSettings.IsValidPassword(password))
+        {
+            ShowAccessFeedback("Use at least 6 characters and begin the password with a character other than a dash.", warning: true);
+            return;
+        }
+
+        var ids = ParseDeviceIds(AllowBox.Text);
+        var restrict = RestrictCheck.IsChecked == true;
+        if (restrict && ids.Count == 0)
+        {
+            ShowAccessFeedback("Add at least one device ID to enable the restriction.", warning: true);
+            AllowBox.Focus();
+            return;
+        }
+
+        var recovering = _settings.LoadError is not null;
+        var previousPassword = _settings.Password;
+        var previousRestriction = _settings.RestrictClients;
+        var previousIds = _settings.AllowedDeviceIds;
+        var idsChanged = !ids.SequenceEqual(previousIds, StringComparer.OrdinalIgnoreCase);
+        var accessChanged = password != previousPassword || restrict != previousRestriction ||
+            (restrict && idsChanged);
+
+        if (recovering || accessChanged || idsChanged)
+        {
+            _settings.Password = password;
+            _settings.RestrictClients = restrict;
+            _settings.AllowedDeviceIds = ids;
+            if (!_settings.Save(recover: recovering))
+            {
+                _settings.Password = previousPassword;
+                _settings.RestrictClients = previousRestriction;
+                _settings.AllowedDeviceIds = previousIds;
+                ShowAccessFeedback("Could not save access settings. Check the settings folder and try again.", warning: true);
+                return;
+            }
+
+            PasswordInput.Password = password;
+            AllowBox.Text = string.Join(", ", ids);
+            if (accessChanged)
+            {
+                _accessChangeVersion = _engine.LaunchVersion;
+            }
+
+            ShowAccessFeedback(recovering
+                ? "Access settings recovered. Select Start receiving on Home."
+                : "Access settings saved.");
+        }
+
+        if (_accessChangeVersion is { } changedAt && changedAt == _engine.LaunchVersion &&
+            _engine.ProcessId is not null)
+        {
+            _engine.Restart();
+            if (_engine.LaunchVersion > changedAt)
+            {
+                _qualityPending = false;
+                UpdateQualityNote();
+            }
+        }
+
+        RefreshState();
+    }
+
+    private void ShowAccessFeedback(string message, bool warning = false)
+    {
+        AccessFeedback.Text = message;
+        AccessFeedback.SetResourceReference(TextBlock.ForegroundProperty, warning ? "WarnBrush" : "OkBrush");
+        AccessFeedback.Visibility = Visibility.Visible;
+        AppendLog(message);
+    }
+
+    private void UpdateAccessNote()
+    {
+        if (_accessChangeVersion is { } changedAt && _engine.LaunchVersion > changedAt)
+        {
+            _accessChangeVersion = null;
+        }
+
+        AccessNote.Text = _settings.LoadError is not null ? "recovery required"
+            : _engine.ProcessId is null ? "on next start"
+            : _accessChangeVersion is not null ? "restart pending"
+            : _settings.Password.Length > 0 ? "password required"
+            : "no password";
+    }
+
+    private static List<string> ParseDeviceIds(string text) => text
+        .Split(new[] { ',', ';', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
+        .Select(id => id.Trim())
+        .Where(id => id.Length > 0)
+        .Distinct(StringComparer.OrdinalIgnoreCase)
+        .ToList();
+
     private void Firewall_Click(object sender, RoutedEventArgs e)
     {
         _enginePath ??= EngineLocator.Find(_settings.EnginePath);
@@ -703,22 +945,25 @@ public partial class MainWindow : Window
             return;
         }
 
-        // Profile Any: a home Wi-Fi is very often classified "Public" by Windows,
-        // and a rule limited to "Private" would then have no effect.
+        // Only the Base64 alphabet is inserted into the script. PowerShell receives the path as data.
+        var encodedPath = Convert.ToBase64String(Encoding.Unicode.GetBytes(exe));
         var command =
-            $"New-NetFirewallRule -DisplayName 'AirMirror (UxPlay)' -Direction Inbound " +
-            $"-Program '{exe}' -Action Allow -Profile Any -Protocol Any -ErrorAction Stop";
+            $"$enginePath = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('{encodedPath}')); " +
+            "New-NetFirewallRule -DisplayName 'AirMirror (UxPlay)' -Direction Inbound " +
+            "-Program $enginePath -Action Allow -Profile Any -Protocol Any -ErrorAction Stop";
+        var encodedCommand = Convert.ToBase64String(Encoding.Unicode.GetBytes(command));
 
         try
         {
-            var psi = new ProcessStartInfo("powershell.exe")
+            var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,
+                "WindowsPowerShell", "v1.0", "powershell.exe"))
             {
                 UseShellExecute = true,
                 Verb = "runas"
             };
             psi.ArgumentList.Add("-NoProfile");
-            psi.ArgumentList.Add("-Command");
-            psi.ArgumentList.Add(command);
+            psi.ArgumentList.Add("-EncodedCommand");
+            psi.ArgumentList.Add(encodedCommand);
 
             Process.Start(psi);
             AppendLog("UAC prompt requested: accept it so the iPhone can see this PC.");
@@ -754,9 +999,20 @@ public partial class MainWindow : Window
 
     protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
     {
+        base.OnClosing(e);
+        if (e.Cancel)
+        {
+            return;
+        }
+
+        if (!_engine.Stop())
+        {
+            e.Cancel = true;
+            FlushLog();
+            return;
+        }
+
         _settings.Save();
         _timer.Stop();
-        _engine.Dispose();
-        base.OnClosing(e);
     }
 }

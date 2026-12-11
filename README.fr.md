@@ -50,9 +50,7 @@ sans partenariat Apple.
 ```
 
 * **Moteur** : [UxPlay](https://github.com/FDH2/UxPlay) (GPLv3), la seule implémentation
-  AirPlay *miroir* maintenue et compatible iOS récent. Compilée depuis `master` (1.74+)
-  car cette branche embarque son propre répondeur mDNS : **pas besoin d'installer le
-  Bonjour SDK d'Apple**.
+  AirPlay *miroir* maintenue et compatible iOS récent. AirMirror utilise une révision fixe d’UxPlay 1.74 qui intègre son répondeur mDNS. Le SDK Bonjour d’Apple est facultatif. [Script de compilation](scripts/build-engine.sh)
 * **Application** : WPF/.NET, sans aucune dépendance NuGet, qui apporte ce que le moteur
   ne fait pas : interface moderne, contrôle du volume, format de fenêtre « iPhone »,
   plein écran à la demande, déconnexion, règle de pare-feu, état de connexion.
@@ -93,7 +91,7 @@ Netflix…) s'affichent en noir, comme sur tout récepteur non certifié.
 
 ### Pré-requis
 
-* Windows 10/11 64 bits, .NET SDK 8+ (testé avec .NET 11).
+* Windows 10/11 64 bits, SDK .NET 11 pour compiler l’application.
 * iPhone et PC sur **le même réseau Wi-Fi** (le profil réseau Windows doit être
   « Privé »).
 
@@ -241,16 +239,16 @@ Profils proposés (liste « QUALITÉ VIDÉO ») :
 
 La mesure (« Mesurer ») fait 8 pings vers l'iPhone quand une session est ouverte (adresse
 lue dans la table TCP du moteur), sinon vers la passerelle, et lit le débit négocié de
-l'interface Wi-Fi. Règle de choix automatique :
+l’interface que Windows utilise pour joindre cette adresse. Règle de choix automatique :
 
 * perte ≥ 3 %, gigue ≥ 30 ms, RTT ≥ 80 ms ou lien < 40 Mbit/s → **Économique** ;
 * perte > 0, gigue ≥ 18 ms, RTT ≥ 40 ms ou lien < 200 Mbit/s → **Réactif** ;
 * gigue ≥ 10 ms, RTT ≥ 20 ms ou lien < 450 Mbit/s → **Équilibré** ;
 * sinon → **Fluide**.
 
-UxPlay ne change pas ces valeurs à chaud : un changement de profil relance le moteur. Si
-l'iPhone est en cours de recopie, le nouveau profil est annoncé puis appliqué à la
-connexion suivante (bouton « Déconnecter » puis « Recopie de l'écran »).
+Un changement de profil relance le moteur. Pendant la recopie, AirMirror attend
+la fin de la session avant de le relancer. Le bouton **Disconnect** applique le
+changement immédiatement.
 
 Décodage : `decodebin` (défaut d'UxPlay) retient `d3d12h264dec` (rang 258), que la doc
 d'UxPlay déconseille sur certaines cartes NVIDIA. L'application force `d3d11h264dec`
@@ -258,6 +256,15 @@ d'UxPlay déconseille sur certaines cartes NVIDIA. L'application force `d3d11h26
 `decodebin` en cas d'échec.
 
 ## 5. Réglages avancés
+
+Saisir un mot de passe ou des identifiants dans l’application, puis cliquer sur
+**Apply access settings**. Cocher **Only allow listed devices** pour activer la
+liste. AirMirror utilise sa propre configuration de démarrage d’UxPlay pour que la
+liste provienne des réglages de l’application. Appliquer une modification
+redémarre le récepteur s’il est actif et met
+fin à la session en cours. Si le fichier de réglages est illisible, vérifier et
+appliquer les réglages d’accès avant de cliquer sur **Start receiving**. La
+récupération conserve une copie du fichier précédent à côté du nouveau.
 
 `%APPDATA%\AirMirror\settings.json` :
 

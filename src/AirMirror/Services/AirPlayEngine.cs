@@ -1,8 +1,8 @@
 using System;
-using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Threading.Tasks;
+using System.Windows.Threading;
 
 namespace AirMirror.Services;
 
@@ -21,8 +21,10 @@ public enum EngineState
 public sealed class AirPlayEngine : IDisposable
 {
     private readonly AppSettings _settings;
+    private readonly Dispatcher _dispatcher;
     private Process? _process;
-    private bool _stopRequested;
+    private string? _startupConfigPath;
+    private bool _stopping;
     private bool _retriedWithFallbackSink;
     private bool _startingFallback;
     private int _mdnsRetries;
@@ -30,9 +32,10 @@ public sealed class AirPlayEngine : IDisposable
     private string? _preferredDecoder;
     private DateTime _startedAt;
 
-    public AirPlayEngine(AppSettings settings)
+    public AirPlayEngine(AppSettings settings, Dispatcher dispatcher)
     {
         _settings = settings;
+        _dispatcher = dispatcher;
     }
 
     public event Action<string>? LogReceived;
@@ -40,6 +43,7 @@ public sealed class AirPlayEngine : IDisposable
 
     public EngineState State { get; private set; } = EngineState.Stopped;
     public int? ProcessId => _process is { HasExited: false } p ? p.Id : null;
+    public long LaunchVersion { get; private set; }
     public string? EnginePath { get; private set; }
     public string ServerName => string.IsNullOrWhiteSpace(_settings.DeviceName)
         ? Environment.MachineName
@@ -52,6 +56,7 @@ public sealed class AirPlayEngine : IDisposable
     /// </summary>
     public void SetClientConnected(bool connected)
     {
+        _dispatcher.VerifyAccess();
         if (State is EngineState.Stopped or EngineState.Starting)
         {
             return;
@@ -62,9 +67,23 @@ public sealed class AirPlayEngine : IDisposable
 
     public void Start()
     {
-        if (_process is { HasExited: false })
+        _dispatcher.VerifyAccess();
+        if (_settings.LoadError is { } loadError)
         {
+            Log(loadError);
             return;
+        }
+
+        if (_process is { } previous)
+        {
+            if (!previous.HasExited)
+            {
+                return;
+            }
+
+            _process = null;
+            previous.Dispose();
+            RemoveStartupConfig();
         }
 
         // The fallback (autovideosink + decodebin) only makes sense for the
@@ -96,7 +115,7 @@ public sealed class AirPlayEngine : IDisposable
         }
 
         EnginePath = path;
-        _stopRequested = false;
+        _stopping = false;
         _startedAt = DateTime.UtcNow;
 
         var psi = new ProcessStartInfo
@@ -115,7 +134,8 @@ public sealed class AirPlayEngine : IDisposable
 
         // Plugins shipped next to the engine: GStreamer is pointed at that folder
         // only, so a local MSYS2 install can neither help nor get in the way.
-        if (EngineLocator.GStreamerPluginDirectory(path) is { } gstPlugins)
+        var gstPlugins = EngineLocator.GStreamerPluginDirectory(path);
+        if (gstPlugins is not null)
         {
             psi.Environment["GST_PLUGIN_SYSTEM_PATH_1_0"] = gstPlugins;
             psi.Environment["GST_PLUGIN_PATH_1_0"] = gstPlugins;
@@ -124,33 +144,38 @@ public sealed class AirPlayEngine : IDisposable
         // Explicit hardware decoding (d3d11) unless asked otherwise: it is what
         // guarantees a smooth picture at 1080p60.
         var decoder = string.IsNullOrWhiteSpace(_settings.VideoDecoder)
-            ? EngineLocator.PreferredDecoder(gstBin)
+            ? EngineLocator.PreferredDecoder(gstPlugins ?? Path.Combine(gstBin, "..", "lib", "gstreamer-1.0"))
             : _settings.VideoDecoder;
 
-        foreach (var arg in _settings.BuildEngineArguments(decoder))
+        var process = new Process { StartInfo = psi, EnableRaisingEvents = true };
+        process.OutputDataReceived += (_, e) => Log(e.Data);
+        process.ErrorDataReceived += (_, e) => Log(e.Data);
+        process.Exited += (_, _) =>
         {
-            psi.ArgumentList.Add(arg);
-        }
+            _dispatcher.BeginInvoke(new Action(() => OnProcessExited(process)));
+        };
 
         try
         {
-            var process = new Process { StartInfo = psi, EnableRaisingEvents = true };
-            process.OutputDataReceived += (_, e) => Log(e.Data);
-            process.ErrorDataReceived += (_, e) => Log(e.Data);
-            process.Exited += (_, _) => OnProcessExited();
+            // An explicit empty startup file prevents UxPlay from inheriting access rules.
+            _startupConfigPath = Path.GetTempFileName();
+            psi.ArgumentList.Add("-rc");
+            psi.ArgumentList.Add(_startupConfigPath);
+            foreach (var arg in _settings.BuildEngineArguments(decoder))
+            {
+                psi.ArgumentList.Add(arg);
+            }
 
             if (!process.Start())
             {
-                Log("Could not start uxplay.exe.");
-                State = EngineState.Stopped;
-                Changed?.Invoke();
-                return;
+                throw new InvalidOperationException("Could not start uxplay.exe.");
             }
 
             _process = process;
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
 
+            LaunchVersion++;
             State = EngineState.Listening;
             Log($"Engine started: {path} (name \"{ServerName}\", ports {_settings.Port}-{_settings.Port + 2}, " +
                 $"{_settings.EffectiveResolution} @ {_settings.EffectiveFps} fps, decoder {decoder})");
@@ -159,42 +184,56 @@ public sealed class AirPlayEngine : IDisposable
         catch (Exception ex)
         {
             Log("Engine start error: " + ex.Message);
-            State = EngineState.Stopped;
+            if (ReferenceEquals(_process, process))
+            {
+                Stop();
+            }
+            else
+            {
+                process.Dispose();
+                RemoveStartupConfig();
+                State = EngineState.Stopped;
+            }
         }
 
         Changed?.Invoke();
     }
 
-    public void Stop()
+    public bool Stop()
     {
-        _stopRequested = true;
-
-        var process = _process;
-        _process = null;
-
-        if (process is not null)
+        _dispatcher.VerifyAccess();
+        if (_process is { } process)
         {
+            _stopping = true;
             try
             {
                 if (!process.HasExited)
                 {
-                    // uxplay has no stop command: terminate the process.
                     process.Kill(entireProcessTree: true);
-                    process.WaitForExit(3000);
+                    if (!process.WaitForExit(3000))
+                    {
+                        Log("The engine did not stop in time.");
+                        return false;
+                    }
                 }
             }
-            catch
+            catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
             {
-                // Process already exited.
+                if (!process.HasExited)
+                {
+                    Log("Could not stop the engine: " + ex.Message);
+                    return false;
+                }
             }
-            finally
-            {
-                process.Dispose();
-            }
+
+            _process = null;
+            process.Dispose();
+            RemoveStartupConfig();
         }
 
         State = EngineState.Stopped;
         Changed?.Invoke();
+        return true;
     }
 
     /// <summary>
@@ -202,20 +241,28 @@ public sealed class AirPlayEngine : IDisposable
     /// is ended by restarting the receiver. The iPhone then shows "Screen
     /// Mirroring" as stopped.
     /// </summary>
-    public void DisconnectClient()
+    public bool DisconnectClient()
     {
         var wasListening = State is EngineState.Listening or EngineState.Streaming;
-        Stop();
+        if (!Stop())
+        {
+            return false;
+        }
+
         if (wasListening)
         {
             Start();
         }
+
+        return true;
     }
 
     public void Restart()
     {
-        Stop();
-        Start();
+        if (Stop())
+        {
+            Start();
+        }
     }
 
     /// <summary>
@@ -225,8 +272,13 @@ public sealed class AirPlayEngine : IDisposable
     /// </summary>
     private async Task VerifyPortsAsync(Process process)
     {
-        await Task.Delay(2500);
-        if (process.HasExited || !ReferenceEquals(process, _process))
+        await Task.Delay(2500).ConfigureAwait(false);
+        await _dispatcher.InvokeAsync(() => VerifyPorts(process));
+    }
+
+    private void VerifyPorts(Process process)
+    {
+        if (!ReferenceEquals(process, _process) || _stopping || process.HasExited)
         {
             return;
         }
@@ -259,17 +311,22 @@ public sealed class AirPlayEngine : IDisposable
         }
     }
 
-    private void OnProcessExited()
+    private void OnProcessExited(Process process)
     {
-        if (_stopRequested)
+        if (!ReferenceEquals(process, _process))
         {
             return;
         }
 
+        _process = null;
+        process.Dispose();
+        RemoveStartupConfig();
+        State = EngineState.Stopped;
+
         var lived = DateTime.UtcNow - _startedAt;
         var sinkFailed = _settings.VideoSink != "autovideosink" && lived < TimeSpan.FromSeconds(6);
 
-        if (sinkFailed && !_retriedWithFallbackSink)
+        if (!_stopping && sinkFailed && !_retriedWithFallbackSink)
         {
             // The configured videosink or decoder does not exist in this
             // GStreamer: retry once with the automatic choices.
@@ -279,8 +336,6 @@ public sealed class AirPlayEngine : IDisposable
             Log($"The videosink \"{_settings.VideoSink}\" failed, retrying with autovideosink.");
             _settings.VideoSink = "autovideosink";
             _settings.VideoDecoder = "decodebin";
-            _process = null;
-            State = EngineState.Stopped;
             _startingFallback = true;
             try
             {
@@ -295,9 +350,25 @@ public sealed class AirPlayEngine : IDisposable
         }
 
         Log("The engine stopped.");
-        _process = null;
-        State = EngineState.Stopped;
         Changed?.Invoke();
+    }
+
+    private void RemoveStartupConfig()
+    {
+        if (_startupConfigPath is not { } configPath)
+        {
+            return;
+        }
+
+        _startupConfigPath = null;
+        try
+        {
+            File.Delete(configPath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log("Could not remove the temporary engine configuration: " + ex.Message);
+        }
     }
 
     private void Log(string? line)

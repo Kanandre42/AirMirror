@@ -88,12 +88,12 @@ public static class EngineLocator
     /// <c>d3d11h264dec</c> is forced when its plugin is present: measured at
     /// ~2 ms per frame in 1080p, against ~87 ms with software decoding.
     /// </summary>
-    public static string PreferredDecoder(string binDirectory)
+    public static string PreferredDecoder(string pluginDirectory)
     {
         try
         {
-            return Directory.Exists(binDirectory) &&
-                   Directory.EnumerateFiles(binDirectory, "libgstd3d11*.dll").Any()
+            return Directory.Exists(pluginDirectory) &&
+                   Directory.EnumerateFiles(pluginDirectory, "libgstd3d11.dll").Any()
                 ? "d3d11h264dec"
                 : "decodebin";
         }

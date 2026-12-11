@@ -45,9 +45,7 @@ Rewriting that part "cleanly" is not possible without an Apple partnership.
 ```
 
 * **Engine**: [UxPlay](https://github.com/FDH2/UxPlay) (GPLv3), the only maintained
-  AirPlay *mirroring* implementation that works with recent iOS. Built from `master`
-  (1.74+) because that branch ships its own mDNS responder: **no need to install Apple's
-  Bonjour SDK**.
+  AirPlay *mirroring* implementation that works with recent iOS. AirMirror pins a revision of UxPlay 1.74 with a built-in mDNS responder, so Apple's Bonjour SDK is optional. [Build script](scripts/build-engine.sh)
 * **Application**: WPF/.NET, zero NuGet dependencies, adding what the engine does not do:
   a modern UI, volume control, the "iPhone" window shape, full screen on demand,
   disconnect, firewall rule, connection status.
@@ -110,7 +108,7 @@ in `%APPDATA%\AirMirror` are kept on purpose so a reinstall finds your quality p
 
 ### b) Build the AirPlay engine (only when building from source)
 
-Requires the .NET SDK 8+ (tested with .NET 11) for the app itself.
+Building the app requires the .NET 11 SDK.
 
 1. Install MSYS2: `winget install MSYS2.MSYS2` (default path `C:\msys64`).
 2. Open an **MSYS2 UCRT64** terminal and run, from the repository root:
@@ -258,22 +256,28 @@ Available profiles ("VIDEO QUALITY" list):
 
 The measurement ("Measure") sends 8 pings to the iPhone when a session is open (address
 read from the engine's TCP table), otherwise to the gateway, and reads the negotiated rate
-of the Wi-Fi interface. Automatic choice rule:
+of the interface Windows uses to reach that address. Automatic choice rule:
 
 * loss ≥ 3 %, jitter ≥ 30 ms, RTT ≥ 80 ms or link < 40 Mbit/s → **Eco**;
 * loss > 0, jitter ≥ 18 ms, RTT ≥ 40 ms or link < 200 Mbit/s → **Responsive**;
 * jitter ≥ 10 ms, RTT ≥ 20 ms or link < 450 Mbit/s → **Balanced**;
 * otherwise → **Fluid**.
 
-UxPlay does not change these values at runtime: a profile change restarts the engine. If
-the iPhone is mirroring, the new profile is announced and applied on the next connection
-("Disconnect" button, then "Screen Mirroring").
+A profile change restarts the engine. During mirroring, AirMirror waits for the
+session to end before restarting. The **Disconnect** button applies the change immediately.
 
 Decoding: `decodebin` (UxPlay's default) picks `d3d12h264dec` (rank 258), which UxPlay's
 docs advise against on some NVIDIA cards. The app forces `d3d11h264dec` (rank 257, DXVA)
 when the `libgstd3d11.dll` plugin is present, and falls back to `decodebin` on failure.
 
 ## 5. Advanced settings
+
+Enter a password or device IDs in the app, then select **Apply access settings**.
+Enable **Only allow listed devices** to enforce the list. AirMirror uses a separate
+UxPlay startup configuration so the list comes from the app settings. Applying a change
+restarts a running receiver and ends the current session. If the settings file
+cannot be read, review and apply the access settings before selecting **Start
+receiving**. Recovery keeps a copy of the previous file beside the new one.
 
 `%APPDATA%\AirMirror\settings.json`:
 

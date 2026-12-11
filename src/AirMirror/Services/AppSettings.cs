@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace AirMirror.Services;
 
@@ -37,6 +39,15 @@ public sealed class AppSettings
     /// </summary>
     public bool LowLatency { get; set; }
 
+    /// <summary>AirPlay password (<c>-pw</c>). Empty = anyone on the network can connect.</summary>
+    public string Password { get; set; } = "";
+
+    /// <summary>When true, only the devices in <see cref="AllowedDeviceIds"/> may connect (<c>-restrict</c>).</summary>
+    public bool RestrictClients { get; set; }
+
+    /// <summary>Allowed client device IDs (<c>-allow</c>). UxPlay prints them in the engine log.</summary>
+    public List<string> AllowedDeviceIds { get; set; } = new();
+
     public bool UsesCustomQuality => Quality is "" or "custom";
 
     /// <summary>Effective profile (automatic mode is resolved by the network measurement).</summary>
@@ -50,48 +61,85 @@ public sealed class AppSettings
 
     public int EffectiveFps => UsesCustomQuality ? Fps : EffectiveProfile.Fps;
 
-    private static string FilePath
-    {
-        get
-        {
-            var dir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "AirMirror");
-            Directory.CreateDirectory(dir);
-            return Path.Combine(dir, "settings.json");
-        }
-    }
+    [JsonIgnore]
+    public string? LoadError { get; private set; }
+
+    private static string FilePath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "AirMirror", "settings.json");
 
     public static AppSettings Load(string? path = null)
     {
         try
         {
-            var file = path ?? FilePath;
-            if (!File.Exists(file))
-            {
-                return new AppSettings();
-            }
-
-            return JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(file),
-                       new JsonSerializerOptions { PropertyNameCaseInsensitive = true })
-                   ?? new AppSettings();
+            var loaded = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(path ?? FilePath),
+                new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+            return (loaded ?? throw new JsonException("Missing settings object.")).Normalized();
         }
-        catch
+        catch (FileNotFoundException)
         {
             return new AppSettings();
         }
+        catch (DirectoryNotFoundException)
+        {
+            return new AppSettings();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return new AppSettings
+            {
+                LoadError = $"Settings could not be read ({ex.GetType().Name}). Reception is stopped until access settings are saved."
+            };
+        }
     }
 
-    public void Save(string? path = null)
+    /// <summary>Writes settings atomically. An explicit recovery also backs up the old file.</summary>
+    public bool Save(string? path = null, bool recover = false)
     {
+        if (LoadError is not null && !recover)
+        {
+            return false;
+        }
+
+        var file = path ?? FilePath;
+        var temp = $"{file}.{Guid.NewGuid():N}.tmp";
+
         try
         {
-            var file = path ?? FilePath;
-            File.WriteAllText(file, JsonSerializer.Serialize(this,
-                new JsonSerializerOptions { WriteIndented = true }));
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(file))!);
+            File.WriteAllText(temp, JsonSerializer.Serialize(this,
+                new JsonSerializerOptions { WriteIndented = true }), Encoding.UTF8);
+
+            if (LoadError is null)
+            {
+                File.Move(temp, file, overwrite: true);
+            }
+            else
+            {
+                try
+                {
+                    File.Replace(temp, file, $"{file}.corrupt-{Guid.NewGuid():N}");
+                }
+                catch (FileNotFoundException)
+                {
+                    File.Move(temp, file);
+                }
+            }
+
+            LoadError = null;
+            return true;
         }
-        catch
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // Settings are not critical: an I/O error is ignored.
+            try
+            {
+                File.Delete(temp);
+            }
+            catch (Exception cleanupError) when (cleanupError is IOException or UnauthorizedAccessException)
+            {
+                // Cleanup is best effort.
+            }
+
+            return false;
         }
     }
 
@@ -105,7 +153,39 @@ public sealed class AppSettings
         {
             "-n", name,
             // Fixed ports: required so the firewall rule stays valid.
-            "-p", port.ToString(),
+            "-p", port.ToString()
+        };
+
+        // Access control is read by uxplay at startup only: a change needs a restart.
+        var password = Password?.Trim() ?? "";
+        if (password.Length > 0)
+        {
+            args.Add("-pw");
+            args.Add(password);
+        }
+
+        var allowed = new List<string>();
+        foreach (var id in AllowedDeviceIds ?? new List<string>())
+        {
+            var clean = id?.Trim();
+            if (!string.IsNullOrEmpty(clean))
+            {
+                allowed.Add(clean);
+            }
+        }
+
+        if (RestrictClients)
+        {
+            args.Add("-restrict");
+            foreach (var id in allowed)
+            {
+                args.Add("-allow");
+                args.Add(id);
+            }
+        }
+
+        args.AddRange(new[]
+        {
             // Windowed video output (never full screen at startup).
             "-vs", VideoSink,
             "-as", AudioSink,
@@ -113,8 +193,10 @@ public sealed class AppSettings
             "-s", EffectiveResolution,
             "-fps", EffectiveFps.ToString(),
             // The iPhone sends its stream statistics (actual frames/s) to the engine.
-            "-FPSdata"
-        };
+            "-FPSdata",
+            // Close frozen video windows after a dropped connection.
+            "-nofreeze"
+        });
 
         if (!string.IsNullOrWhiteSpace(decoder))
         {
@@ -130,4 +212,20 @@ public sealed class AppSettings
 
         return args;
     }
+
+    private AppSettings Normalized()
+    {
+        var password = Password?.Trim() ?? "";
+        AllowedDeviceIds ??= new List<string>();
+        if ((Password is { Length: > 0 } && !IsValidPassword(password)) ||
+            (RestrictClients && !AllowedDeviceIds.Exists(id => !string.IsNullOrWhiteSpace(id))))
+        {
+            throw new JsonException("Invalid access settings.");
+        }
+
+        Password = password;
+        return this;
+    }
+
+    public static bool IsValidPassword(string password) => password.Length >= 6 && !password.StartsWith('-');
 }
